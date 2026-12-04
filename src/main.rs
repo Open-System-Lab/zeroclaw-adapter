@@ -1,18 +1,26 @@
 //! zeroclaw — a Paperclip adapter engine in Rust.
 //!
-//! Paperclip hands a run to a child process (env + wake context). This binary:
+//! Paperclip hands a run to this binary with the run context in env. The engine:
 //!   1. reads the issue it was dispatched for,
-//!   2. drives a chat-completions loop against the 9router gateway with three
-//!      tools (comment / set status / finish),
-//!   3. applies the tool calls through the Paperclip API with the run's token.
+//!   2. loops over chat completions against the 9router gateway with tools,
+//!   3. applies them: Paperclip API calls, plus file/shell work pinned to the
+//!      run's workspace cwd,
+//!   4. posts the final summary and closes the card.
 //!
-//! Every input arrives through the environment: the JS shim in `adapter/`
-//! builds it from the adapter execution context.
+//! Safety floor: every filesystem path must resolve inside ZEROCLAW_WORKSPACE_CWD,
+//! and shell commands must name an allowlisted binary with no shell metacharacters.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 
-const MAX_STEPS_DEFAULT: usize = 8;
+const MAX_STEPS_DEFAULT: usize = 24;
+const SHELL_TIMEOUT_SEC: u64 = 600;
+const TOOL_OUTPUT_LIMIT: usize = 6000;
+const SHELL_ALLOWLIST: &[&str] = &[
+    "git", "cargo", "rustc", "ls", "cat", "head", "tail", "rg", "grep", "find", "wc", "sort",
+    "diff", "jq", "mkdir", "cp", "mv", "pwd",
+];
 
 struct Cfg {
     api: String,
@@ -26,6 +34,7 @@ struct Cfg {
     max_steps: usize,
     title: String,
     body: String,
+    cwd: PathBuf,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -54,7 +63,7 @@ fn parse_lenient(body: &str) -> Option<Value> {
         .next()
 }
 
-fn load_env_file(path: &std::path::Path) -> Vec<(String, String)> {
+fn load_env_file(path: &Path) -> Vec<(String, String)> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -75,7 +84,7 @@ fn cfg() -> Result<Cfg> {
     let mut llm_key = env_or("ZEROCLAW_LLM_KEY", "");
     if llm_base.is_empty() || llm_key.is_empty() {
         let home = std::env::var("HOME").unwrap_or_default();
-        for (k, v) in load_env_file(&std::path::Path::new(&home).join(".config/zeroclaw/9router.env")) {
+        for (k, v) in load_env_file(&Path::new(&home).join(".config/zeroclaw/9router.env")) {
             match k.as_str() {
                 "ZEROCLAW_BASE_URL" if llm_base.is_empty() => llm_base = v,
                 "ZEROCLAW_API_KEY" if llm_key.is_empty() => llm_key = v,
@@ -87,6 +96,22 @@ fn cfg() -> Result<Cfg> {
     if issue.is_empty() {
         bail!("ZEROCLAW_ISSUE_ID is required (the shim passes context.issueId / taskId)");
     }
+    let cwd_raw = env_or("ZEROCLAW_WORKSPACE_CWD", "");
+    if cwd_raw.is_empty() && env_or("ZEROCLAW_ALLOW_NO_WORKSPACE", "") != "1" {
+        bail!(
+            "No workspace bound: ZEROCLAW_WORKSPACE_CWD is empty. Bind the card to a project workspace \
+             (or set ZEROCLAW_ALLOW_NO_WORKSPACE=1 for comment-only work)."
+        );
+    }
+    let cwd = if cwd_raw.is_empty() {
+        std::env::current_dir().context("resolving cwd")?
+    } else {
+        let p = PathBuf::from(&cwd_raw);
+        if !p.is_dir() {
+            bail!("workspace cwd does not exist: {cwd_raw}");
+        }
+        p.canonicalize().context("canonicalizing workspace cwd")?
+    };
     Ok(Cfg {
         api: env_or("ZEROCLAW_API_URL", "http://127.0.0.1:3100"),
         token: env_or("ZEROCLAW_RUN_TOKEN", ""),
@@ -99,6 +124,7 @@ fn cfg() -> Result<Cfg> {
         max_steps: env_or("ZEROCLAW_MAX_STEPS", "").parse().unwrap_or(MAX_STEPS_DEFAULT),
         title: env_or("ZEROCLAW_TASK_TITLE", ""),
         body: env_or("ZEROCLAW_TASK_BODY", ""),
+        cwd,
     })
 }
 
@@ -157,6 +183,101 @@ impl Cfg {
         println!("zeroclaw: status -> {}", status);
         Ok(())
     }
+
+    /// Resolve a model-supplied path inside the workspace. `..` escapes and
+    /// absolute paths outside the workspace are rejected.
+    fn resolve(&self, rel: &str) -> Result<PathBuf> {
+        let candidate = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            self.cwd.join(rel)
+        };
+        let parent = candidate.parent().unwrap_or(&self.cwd);
+        let canon_parent = if parent.exists() {
+            parent.canonicalize()?
+        } else {
+            // allow creating nested files: canonicalize nearest existing ancestor
+            let mut p = parent.to_path_buf();
+            let mut rel_tail: Vec<std::ffi::OsString> = Vec::new();
+            while !p.exists() {
+                match (p.file_name(), p.parent()) {
+                    (Some(name), Some(up)) => {
+                        rel_tail.push(name.to_os_string());
+                        p = up.to_path_buf();
+                    }
+                    _ => break,
+                }
+            }
+            let mut base = p.canonicalize()?;
+            for seg in rel_tail.iter().rev() {
+                base.push(seg);
+            }
+            base
+        };
+        if !canon_parent.starts_with(&self.cwd) {
+            bail!("path escapes the workspace: {rel}");
+        }
+        Ok(canon_parent.join(candidate.file_name().unwrap_or_default()))
+    }
+
+    async fn shell(&self, command: &str) -> Result<String> {
+        if command.contains([';', '|', '&', '`', '$', '>', '<', '\n']) {
+            bail!("shell metacharacters are not allowed; run one plain command");
+        }
+        let argv = split_args(command)?;
+        if argv.is_empty() {
+            bail!("empty command");
+        }
+        let bin = Path::new(&argv[0]).file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !SHELL_ALLOWLIST.contains(&bin) {
+            bail!("command '{bin}' is not allowlisted (allowed: {})", SHELL_ALLOWLIST.join(", "));
+        }
+        println!("zeroclaw: $ {}", command);
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(SHELL_TIMEOUT_SEC),
+            tokio::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(&self.cwd)
+                .env("GIT_PAGER", "cat")
+                .output(),
+        )
+        .await
+        .map_err(|_| anyhow!("command timed out after {SHELL_TIMEOUT_SEC}s"))??;
+        let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !err.trim().is_empty() {
+            text.push_str("\n[stderr]\n");
+            text.push_str(&err);
+        }
+        text.push_str(&format!("\n[exit {}]", out.status.code().unwrap_or(-1)));
+        Ok(trunc(&text, TOOL_OUTPUT_LIMIT))
+    }
+}
+
+fn split_args(s: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in s.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, c) if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if quote.is_some() {
+        bail!("unbalanced quote");
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    Ok(out)
 }
 
 fn trunc(s: &str, n: usize) -> String {
@@ -165,45 +286,13 @@ fn trunc(s: &str, n: usize) -> String {
 
 fn tools() -> Value {
     json!([
-        {
-            "type": "function",
-            "function": {
-                "name": "paperclip_comment",
-                "description": "Post a comment on the current Paperclip issue. Use for progress notes and findings.",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "body": { "type": "string", "description": "markdown comment body" } },
-                    "required": ["body"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "paperclip_set_status",
-                "description": "Move the issue: in_progress while working, done when the task is finished.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "status": { "type": "string", "enum": ["in_progress", "done"] },
-                        "comment": { "type": "string", "description": "optional comment stored with the transition" }
-                    },
-                    "required": ["status"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "finish",
-                "description": "End the run. Posts the summary as the final comment and marks the issue done.",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "summary": { "type": "string" } },
-                    "required": ["summary"]
-                }
-            }
-        }
+        {"type":"function","function":{"name":"read_file","description":"Read a file inside the workspace.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"number"},"limit":{"type":"number"}},"required":["path"]}}},
+        {"type":"function","function":{"name":"write_file","description":"Write a whole file inside the workspace (creates parent dirs).","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
+        {"type":"function","function":{"name":"patch","description":"Replace one exact substring in a file; old must occur exactly once.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}}},
+        {"type":"function","function":{"name":"shell","description":format!("Run one allowlisted command in the workspace ({}) and return its output. No pipes, redirects, or chaining.", SHELL_ALLOWLIST.join(", ")),"parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}},
+        {"type":"function","function":{"name":"paperclip_comment","description":"Post a comment on the current Paperclip issue. Use for progress notes and findings.","parameters":{"type":"object","properties":{"body":{"type":"string","description":"markdown comment body"}},"required":["body"]}}},
+        {"type":"function","function":{"name":"paperclip_set_status","description":"Move the issue: in_progress while working, done when the task is finished.","parameters":{"type":"object","properties":{"status":{"type":"string","enum":["in_progress","done"]},"comment":{"type":"string","description":"optional comment stored with the transition"}},"required":["status"]}}},
+        {"type":"function","function":{"name":"finish","description":"End the run. Posts the summary as the final comment and marks the issue done.","parameters":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}}}
     ])
 }
 
@@ -257,6 +346,51 @@ fn message_content(resp: &Value) -> (String, Vec<Value>) {
     (content, calls)
 }
 
+async fn run_tool(cfg: &Cfg, name: &str, args: &Value) -> Result<String> {
+    match name {
+        "read_file" => {
+            let p = cfg.resolve(args.get("path").and_then(|v| v.as_str()).unwrap_or(""))?;
+            let text = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(400) as usize;
+            let out: Vec<String> = text.lines().skip(offset).take(limit).map(str::to_string).collect();
+            Ok(trunc(&out.join("\n"), TOOL_OUTPUT_LIMIT))
+        }
+        "write_file" => {
+            let p = cfg.resolve(args.get("path").and_then(|v| v.as_str()).unwrap_or(""))?;
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&p, content).with_context(|| format!("writing {}", p.display()))?;
+            Ok(format!("wrote {} bytes to {}", content.len(), p.display()))
+        }
+        "patch" => {
+            let p = cfg.resolve(args.get("path").and_then(|v| v.as_str()).unwrap_or(""))?;
+            let old = args.get("old").and_then(|v| v.as_str()).unwrap_or("");
+            let new = args.get("new").and_then(|v| v.as_str()).unwrap_or("");
+            let text = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
+            let hits = text.matches(old).count();
+            if old.is_empty() || hits != 1 {
+                bail!("old string must occur exactly once (found {hits})");
+            }
+            std::fs::write(&p, text.replacen(old, new, 1))?;
+            Ok(format!("patched {}", p.display()))
+        }
+        "shell" => cfg.shell(args.get("command").and_then(|v| v.as_str()).unwrap_or("")).await,
+        "paperclip_comment" => {
+            let b = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            cfg.comment(b).await.map(|_| "comment posted".to_string())
+        }
+        "paperclip_set_status" => {
+            let s = args.get("status").and_then(|v| v.as_str()).unwrap_or("in_progress");
+            let c = args.get("comment").and_then(|v| v.as_str());
+            cfg.set_status(s, c).await.map(|_| format!("status set to {s}"))
+        }
+        other => Err(anyhow!("unknown tool {other}")),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--version") {
@@ -265,10 +399,11 @@ async fn main() -> Result<()> {
     }
     let cfg = cfg()?;
     println!(
-        "zeroclaw {} | issue {} | model {} | gateway {}",
+        "zeroclaw {} | issue {} | model {} | cwd {} | gateway {}",
         env!("CARGO_PKG_VERSION"),
         cfg.issue,
         cfg.model,
+        cfg.cwd.display(),
         cfg.llm_base
     );
 
@@ -280,11 +415,15 @@ async fn main() -> Result<()> {
 
     let system = format!(
         "You are zeroclaw, the Rust agent behind a Paperclip adapter. You are working issue {ident} of company {}.\n\
-         You run on the 9router gateway model `{}`.\n\
-         Tools: paperclip_comment(body), paperclip_set_status(status, comment?), finish(summary).\n\
-         Rules: work in small verified steps; comment only durable facts (what you checked, what you ran); never invent output; \
-         call finish when the card's acceptance is met or the work is genuinely blocked, stating which.",
-        cfg.company, cfg.model
+         You run on the 9router gateway model `{}`. Workspace root (the only place you may read or write): {}\n\
+         Tools: read_file(path, offset?, limit?), write_file(path, content), patch(path, old, new), shell(command), \
+         paperclip_comment(body), paperclip_set_status(status, comment?), finish(summary).\n\
+         Rules: read before you write; keep diffs minimal; verify with a real command (cargo build/test, git status) before claiming success; \
+         never invent command output; do not commit or push unless the card asks; \
+         call finish when the acceptance is met or you are genuinely blocked, naming which and why.",
+        cfg.company,
+        cfg.model,
+        cfg.cwd.display()
     );
     let user = format!("Title: {title}\n\n{desc}");
     let mut messages: Vec<Value> = vec![json!({"role":"system","content":system}), json!({"role":"user","content":user})];
@@ -294,10 +433,14 @@ async fn main() -> Result<()> {
         let resp = chat(&cfg, &messages).await?;
         let (content, calls) = message_content(&resp);
         if !content.trim().is_empty() {
-            println!("zeroclaw: step {} thought: {}", step, trunc(&content, 200));
+            println!("zeroclaw: step {} thought: {}", step, trunc(&content, 300));
         }
         if calls.is_empty() {
-            let summary = if content.trim().is_empty() { "zeroclaw finished without a summary.".to_string() } else { content };
+            let summary = if content.trim().is_empty() {
+                "zeroclaw finished without a summary.".to_string()
+            } else {
+                content
+            };
             cfg.set_status("done", Some(&summary)).await?;
             done = true;
             break;
@@ -308,30 +451,20 @@ async fn main() -> Result<()> {
             let raw_args = call.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
             let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
             let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("call").to_string();
-            let result = match name {
-                "paperclip_comment" => {
-                    let b = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
-                    cfg.comment(b).await.map(|_| "comment posted".to_string())
-                }
-                "paperclip_set_status" => {
-                    let s = args.get("status").and_then(|v| v.as_str()).unwrap_or("in_progress");
-                    let c = args.get("comment").and_then(|v| v.as_str());
-                    cfg.set_status(s, c).await.map(|_| format!("status set to {s}"))
-                }
-                "finish" => {
-                    let s = args.get("summary").and_then(|v| v.as_str()).unwrap_or("done");
-                    cfg.set_status("done", Some(s)).await.map(|_| "finished".to_string())
-                }
-                other => Err(anyhow!("unknown tool {other}")),
-            };
-            let payload = match result {
-                Ok(ok) => {
-                    if name == "finish" {
+            let payload = if name == "finish" {
+                let s = args.get("summary").and_then(|v| v.as_str()).unwrap_or("done");
+                match cfg.set_status("done", Some(s)).await {
+                    Ok(()) => {
                         done = true;
+                        json!({"ok": true, "result": "finished"})
                     }
-                    json!({"ok": true, "result": ok})
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
                 }
-                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            } else {
+                match run_tool(&cfg, name, &args).await {
+                    Ok(v) => json!({"ok": true, "result": v}),
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                }
             };
             messages.push(json!({"role":"tool","tool_call_id":id,"content":payload.to_string()}));
         }
@@ -360,5 +493,38 @@ mod tests {
         let nd = "{\"x\":1}\n{\"y\":2}\n";
         assert_eq!(parse_lenient(nd).unwrap()["y"], 2);
         assert!(parse_lenient("not json").is_none());
+    }
+
+    #[test]
+    fn split_args_handles_quotes() {
+        assert_eq!(
+            split_args("git commit -m \"a b\"").unwrap(),
+            vec!["git", "commit", "-m", "a b"]
+        );
+        assert!(split_args("git commit -m \"unbalanced").is_err());
+    }
+
+    #[test]
+    fn resolve_blocks_escapes() {
+        let dir = std::env::temp_dir().join(format!("zc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Cfg {
+            api: String::new(),
+            token: String::new(),
+            run_id: String::new(),
+            company: String::new(),
+            issue: String::new(),
+            model: String::new(),
+            llm_base: String::new(),
+            llm_key: String::new(),
+            max_steps: 1,
+            title: String::new(),
+            body: String::new(),
+            cwd: dir.canonicalize().unwrap(),
+        };
+        assert!(cfg.resolve("ok.txt").is_ok());
+        assert!(cfg.resolve("../escape.txt").is_err());
+        assert!(cfg.resolve("/etc/passwd").is_err());
+        std::fs::remove_dir_all(&cfg.cwd).ok();
     }
 }

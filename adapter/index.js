@@ -57,10 +57,16 @@ Core fields:
 - baseUrl (text, optional): OpenAI-compatible gateway base URL (default http://127.0.0.1:20129/v1)
 - apiKey (text, optional): gateway key; falls back to ~/.config/zeroclaw/9router.env
 - timeoutSec (number, optional): run timeout in seconds (default 1800)
-- maxSteps (number, optional): tool-loop budget (default 8)
+- maxSteps (number, optional): tool-loop budget (default 24)
+- cwd (text, optional): workspace root; otherwise the run's project workspace env is used
 
-The engine reads PAPERCLIP_* run env supplied by Paperclip and applies
-comment/set_status/finish through the Paperclip API with the run token.
+Tools (v0.2): read_file / write_file / patch / shell (allowlisted: git, cargo, rustc,
+ls, cat, head, tail, rg, grep, find, wc, sort, diff, jq, mkdir, cp, mv, pwd) plus
+paperclip_comment / paperclip_set_status / finish. All file paths must resolve inside
+the workspace root; shell runs with no metacharacters (no pipes, redirects, chaining).
+
+Set allowNoWorkspace (toggle) only for comment-only cards with no project bound —
+otherwise the engine refuses to start rather than falling back to /home/ubuntu.
 `;
 
 function buildEnv(ctx, cfg) {
@@ -81,9 +87,22 @@ function buildEnv(ctx, cfg) {
   env.ZEROCLAW_LLM_BASE = String(cfg.baseUrl ?? gateway.ZEROCLAW_BASE_URL ?? "");
   env.ZEROCLAW_LLM_KEY = String(cfg.apiKey ?? gateway.ZEROCLAW_API_KEY ?? "");
   if (cfg.maxSteps !== undefined && cfg.maxSteps !== null) env.ZEROCLAW_MAX_STEPS = String(cfg.maxSteps);
+  if (cfg.allowNoWorkspace === true) env.ZEROCLAW_ALLOW_NO_WORKSPACE = "1";
+  // Workspace pin: config wins, then Paperclip's workspace env, then context.
+  const cwd = resolveWorkspaceCwd(ctx, cfg);
+  if (cwd) env.ZEROCLAW_WORKSPACE_CWD = cwd;
   // Paperclip's own env must keep winning for PAPERCLIP_* keys it assigned.
   if (process.env.PAPERCLIP_API_URL) env.PAPERCLIP_API_URL = process.env.PAPERCLIP_API_URL;
   return env;
+}
+
+function resolveWorkspaceCwd(ctx, cfg) {
+  if (typeof cfg.cwd === "string" && cfg.cwd.trim()) return cfg.cwd.trim();
+  const ctxCtx = ctx.context ?? {};
+  for (const v of [process.env.PAPERCLIP_WORKSPACE_CWD, ctxCtx.workspaceCwd, ctxCtx.cwd]) {
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return null;
 }
 
 function redact(env) {
@@ -116,18 +135,19 @@ export function createServerAdapter() {
       }
       const env = buildEnv(ctx, cfg);
       const timeoutSec = Number(cfg.timeoutSec ?? 1800);
+      const cwd = env.ZEROCLAW_WORKSPACE_CWD ?? process.cwd();
       const args = [];
       await ctx.onMeta?.({
         adapterType: "zeroclaw",
         command: bin,
         commandArgs: args,
-        cwd: process.cwd(),
+        cwd,
         env: redact(env),
       });
       await ctx.onSpawn?.({ pid: 0, processGroupId: null, startedAt: new Date().toISOString() });
 
       return await new Promise((resolve) => {
-        const child = spawn(bin, args, { cwd: process.cwd(), env, stdio: ["ignore", "pipe", "pipe"] });
+        const child = spawn(bin, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
         let out = "";
         let err = "";
         let timedOut = false;
