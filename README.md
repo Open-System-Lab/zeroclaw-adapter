@@ -50,10 +50,15 @@ Then create an agent with `adapterType: "zeroclaw"` and config:
 `adapter/testEnvironment` checks the binary, its `--version`, the gateway
 `/models` list, and that the configured model is served.
 
-## Limits (deliberate, v1)
+## Tools (v0.2)
 
-- Tools are Paperclip-only: no shell, no file edits. Cards must be answerable
-  with comments and status moves; a card that needs code changes is out of scope
-  until a shell/edit tool is added behind an explicit allowlist.
-- No session resumption: every run starts from the issue text.
-- `cargo test` covers the gateway response parser (plain JSON, SSE, NDJSON).
+- `read_file(path, offset?, limit?)` — read a file in the workspace.
+- `write_file(path, content)` — write a file, creating parent dirs.
+- `patch(path, old, new)` — replace one exact substring; `old` must occur exactly once.
+- `shell(command)` — run one allowlisted command (git, cargo, rustc, ls, cat, head, tail, rg, grep, find, wc, sort, diff, jq, mkdir, cp, mv, pwd); no pipes, redirects, or chaining.
+- `paperclip_comment(body)` — durable progress note.
+- `paperclip_set_status(status, comment?)` — `in_progress` / `done`.
+- `finish(summary)` — final comment + close.
+
+Safety floor: every path resolves inside the workspace root; shell is one
+plain allowlisted command, no pipes/redirects/chaining.
