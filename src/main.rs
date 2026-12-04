@@ -34,7 +34,8 @@ struct Cfg {
     max_steps: usize,
     title: String,
     body: String,
-    cwd: PathBuf,
+    cwd: Option<PathBuf>,
+    allow_no_workspace: bool,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -97,20 +98,15 @@ fn cfg() -> Result<Cfg> {
         bail!("ZEROCLAW_ISSUE_ID is required (the shim passes context.issueId / taskId)");
     }
     let cwd_raw = env_or("ZEROCLAW_WORKSPACE_CWD", "");
-    if cwd_raw.is_empty() && env_or("ZEROCLAW_ALLOW_NO_WORKSPACE", "") != "1" {
-        bail!(
-            "No workspace bound: ZEROCLAW_WORKSPACE_CWD is empty. Bind the card to a project workspace \
-             (or set ZEROCLAW_ALLOW_NO_WORKSPACE=1 for comment-only work)."
-        );
-    }
+    let allow_no_workspace = env_or("ZEROCLAW_ALLOW_NO_WORKSPACE", "") == "1";
     let cwd = if cwd_raw.is_empty() {
-        std::env::current_dir().context("resolving cwd")?
+        None
     } else {
         let p = PathBuf::from(&cwd_raw);
         if !p.is_dir() {
             bail!("workspace cwd does not exist: {cwd_raw}");
         }
-        p.canonicalize().context("canonicalizing workspace cwd")?
+        Some(p.canonicalize().context("canonicalizing workspace cwd")?)
     };
     Ok(Cfg {
         api: env_or("ZEROCLAW_API_URL", "http://127.0.0.1:3100"),
@@ -125,6 +121,7 @@ fn cfg() -> Result<Cfg> {
         title: env_or("ZEROCLAW_TASK_TITLE", ""),
         body: env_or("ZEROCLAW_TASK_BODY", ""),
         cwd,
+        allow_no_workspace,
     })
 }
 
@@ -184,15 +181,62 @@ impl Cfg {
         Ok(())
     }
 
+    fn cwd(&self) -> Result<&Path> {
+        self.cwd.as_deref().ok_or_else(|| {
+            anyhow!(
+                "No workspace bound. Bind the card to a project workspace, or set \
+                 ZEROCLAW_ALLOW_NO_WORKSPACE=1 for comment-only work."
+            )
+        })
+    }
+
+    /// When the run carries no workspace, locate the managed checkout for the
+    /// issue's project: `~/.paperclip/instances/default/projects/<co>/<proj>/<repoName>`,
+    /// or the origin-mismatch variant `…-<sha256(repoUrl)[..12]>`.
+    async fn workspace_fallback(&self, issue: &Value) -> Result<PathBuf> {
+        let pid = issue.get("projectId").and_then(|v| v.as_str()).unwrap_or("");
+        if pid.is_empty() {
+            bail!("no workspace bound and the issue has no projectId to resolve one from");
+        }
+        let url = format!("{}/api/projects/{}/workspaces", self.api, pid);
+        let r = self.req(client().get(url)).send().await?;
+        let s = r.text().await?;
+        let ws: Value = parse_lenient(&s).ok_or_else(|| anyhow!("workspace list non-JSON: {}", trunc(&s, 200)))?;
+        let primary = ws
+            .as_array()
+            .and_then(|a| a.iter().find(|w| w.get("isPrimary").and_then(|v| v.as_bool()).unwrap_or(false)))
+            .and_then(|w| w.get("repoUrl").and_then(|v| v.as_str()))
+            .ok_or_else(|| anyhow!("project {pid} has no primary git workspace"))?;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let root = Path::new(&home)
+            .join(".paperclip/instances/default/projects")
+            .join(&self.company)
+            .join(pid);
+        let repo_name = primary.trim_end_matches(".git").rsplit('/').next().unwrap_or("repo").to_string();
+        let hash = sha256_hex(primary);
+        for cand in [root.join(&repo_name), root.join(format!("{repo_name}-{}", &hash[..12]))] {
+            if cand.join(".git").is_dir() {
+                println!("zeroclaw: workspace fallback -> {}", cand.display());
+                return Ok(cand.canonicalize()?);
+            }
+        }
+        bail!(
+            "no checkout materialized for project {pid} (looked in {} for {repo_name}); \
+             the workspace has not been prepared yet",
+            root.display()
+        )
+    }
+
     /// Resolve a model-supplied path inside the workspace. `..` escapes and
     /// absolute paths outside the workspace are rejected.
     fn resolve(&self, rel: &str) -> Result<PathBuf> {
+        let root = self.cwd()?;
         let candidate = if Path::new(rel).is_absolute() {
             PathBuf::from(rel)
         } else {
-            self.cwd.join(rel)
+            root.join(rel)
         };
-        let parent = candidate.parent().unwrap_or(&self.cwd);
+        let parent = candidate.parent().unwrap_or(root);
         let canon_parent = if parent.exists() {
             parent.canonicalize()?
         } else {
@@ -214,7 +258,7 @@ impl Cfg {
             }
             base
         };
-        if !canon_parent.starts_with(&self.cwd) {
+        if !canon_parent.starts_with(root) {
             bail!("path escapes the workspace: {rel}");
         }
         Ok(canon_parent.join(candidate.file_name().unwrap_or_default()))
@@ -237,7 +281,7 @@ impl Cfg {
             std::time::Duration::from_secs(SHELL_TIMEOUT_SEC),
             tokio::process::Command::new(&argv[0])
                 .args(&argv[1..])
-                .current_dir(&self.cwd)
+                .current_dir(self.cwd()?)
                 .env("GIT_PAGER", "cat")
                 .output(),
         )
@@ -278,6 +322,13 @@ fn split_args(s: &str) -> Result<Vec<String>> {
         out.push(cur);
     }
     Ok(out)
+}
+
+fn sha256_hex(s: &str) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(s.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn trunc(s: &str, n: usize) -> String {
@@ -397,17 +448,27 @@ async fn main() -> Result<()> {
         println!("zeroclaw {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let cfg = cfg()?;
+    let mut cfg = cfg()?;
+    let cwd_label = cfg.cwd.as_deref().map(|p| p.display().to_string()).unwrap_or_else(|| "(unbound)".into());
     println!(
         "zeroclaw {} | issue {} | model {} | cwd {} | gateway {}",
         env!("CARGO_PKG_VERSION"),
         cfg.issue,
         cfg.model,
-        cfg.cwd.display(),
+        cwd_label,
         cfg.llm_base
     );
 
     let issue = cfg.issue_view().await.context("fetching issue")?;
+    if cfg.cwd.is_none() {
+        match cfg.workspace_fallback(&issue).await {
+            Ok(p) => cfg.cwd = Some(p),
+            Err(e) if cfg.allow_no_workspace => {
+                println!("zeroclaw: no workspace ({e}); running comment-only");
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let ident = issue.get("identifier").and_then(|v| v.as_str()).unwrap_or(&cfg.issue).to_string();
     let desc = issue.get("description").and_then(|v| v.as_str()).unwrap_or(&cfg.body).to_string();
     let title = issue.get("title").and_then(|v| v.as_str()).map(str::to_string).unwrap_or(cfg.title.clone());
@@ -423,7 +484,7 @@ async fn main() -> Result<()> {
          call finish when the acceptance is met or you are genuinely blocked, naming which and why.",
         cfg.company,
         cfg.model,
-        cfg.cwd.display()
+        cwd_label
     );
     let user = format!("Title: {title}\n\n{desc}");
     let mut messages: Vec<Value> = vec![json!({"role":"system","content":system}), json!({"role":"user","content":user})];
@@ -520,11 +581,12 @@ mod tests {
             max_steps: 1,
             title: String::new(),
             body: String::new(),
-            cwd: dir.canonicalize().unwrap(),
+            cwd: Some(dir.canonicalize().unwrap()),
+            allow_no_workspace: false,
         };
         assert!(cfg.resolve("ok.txt").is_ok());
         assert!(cfg.resolve("../escape.txt").is_err());
         assert!(cfg.resolve("/etc/passwd").is_err());
-        std::fs::remove_dir_all(&cfg.cwd).ok();
+        std::fs::remove_dir_all(cfg.cwd.clone().unwrap()).ok();
     }
 }

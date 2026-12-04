@@ -98,8 +98,10 @@ function buildEnv(ctx, cfg) {
 
 function resolveWorkspaceCwd(ctx, cfg) {
   if (typeof cfg.cwd === "string" && cfg.cwd.trim()) return cfg.cwd.trim();
+  const ws = ctx.context?.paperclipWorkspace;
+  const fromWs = ws && typeof ws === "object" ? ws.cwd : undefined;
   const ctxCtx = ctx.context ?? {};
-  for (const v of [process.env.PAPERCLIP_WORKSPACE_CWD, ctxCtx.workspaceCwd, ctxCtx.cwd]) {
+  for (const v of [process.env.PAPERCLIP_WORKSPACE_CWD, fromWs, cfg.workspaceDir, ctxCtx.workspaceCwd, ctxCtx.cwd]) {
     if (typeof v === "string" && v.trim()) return v.trim();
   }
   return null;
