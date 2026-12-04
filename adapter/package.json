@@ -1,0 +1,13 @@
+{
+  "name": "@open-system-lab/paperclip-adapter-zeroclaw",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Paperclip external adapter plugin for zeroclaw (Rust engine over the 9router gateway)",
+  "exports": {
+    ".": "./index.js"
+  },
+  "paperclip": {
+    "adapterType": "zeroclaw"
+  },
+  "license": "MIT"
+}
