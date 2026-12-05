@@ -87,6 +87,7 @@ function buildEnv(ctx, cfg) {
   env.ZEROCLAW_LLM_BASE = String(cfg.baseUrl ?? gateway.ZEROCLAW_BASE_URL ?? "");
   env.ZEROCLAW_LLM_KEY = String(cfg.apiKey ?? gateway.ZEROCLAW_API_KEY ?? "");
   if (cfg.maxSteps !== undefined && cfg.maxSteps !== null) env.ZEROCLAW_MAX_STEPS = String(cfg.maxSteps);
+  if (cfg.shellTimeoutSec !== undefined && cfg.shellTimeoutSec !== null) env.ZEROCLAW_SHELL_TIMEOUT = String(cfg.shellTimeoutSec);
   if (cfg.allowNoWorkspace === true) env.ZEROCLAW_ALLOW_NO_WORKSPACE = "1";
   // Workspace pin: config wins, then Paperclip's workspace env, then context.
   const cwd = resolveWorkspaceCwd(ctx, cfg);

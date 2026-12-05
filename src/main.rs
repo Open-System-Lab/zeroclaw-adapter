@@ -19,7 +19,7 @@ const SHELL_TIMEOUT_SEC: u64 = 600;
 const TOOL_OUTPUT_LIMIT: usize = 6000;
 const SHELL_ALLOWLIST: &[&str] = &[
     "git", "cargo", "rustc", "ls", "cat", "head", "tail", "rg", "grep", "find", "wc", "sort",
-    "diff", "jq", "mkdir", "cp", "mv", "pwd",
+    "diff", "jq", "mkdir", "cp", "mv", "pwd", "pkg-config", "pkgconf", "cmake", "make", "tar",
 ];
 
 struct Cfg {
@@ -36,6 +36,7 @@ struct Cfg {
     body: String,
     cwd: Option<PathBuf>,
     allow_no_workspace: bool,
+    shell_timeout: u64,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -122,6 +123,9 @@ fn cfg() -> Result<Cfg> {
         body: env_or("ZEROCLAW_TASK_BODY", ""),
         cwd,
         allow_no_workspace,
+        shell_timeout: env_or("ZEROCLAW_SHELL_TIMEOUT", "")
+            .parse()
+            .unwrap_or(SHELL_TIMEOUT_SEC),
     })
 }
 
@@ -272,21 +276,46 @@ impl Cfg {
         if argv.is_empty() {
             bail!("empty command");
         }
-        let bin = Path::new(&argv[0]).file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if !SHELL_ALLOWLIST.contains(&bin) {
-            bail!("command '{bin}' is not allowlisted (allowed: {})", SHELL_ALLOWLIST.join(", "));
+        // Leading `KEY=VALUE` tokens are env prefixes (`CARGO_TARGET_DIR=… cargo build`),
+        // not a command — models write them constantly; treat them as env, not a rejection.
+        let mut idx = 0;
+        let mut envs: Vec<(String, String)> = Vec::new();
+        while idx < argv.len() {
+            let tok = &argv[idx];
+            match tok.split_once('=') {
+                Some((k, v)) if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
+                    envs.push((k.to_string(), v.to_string()));
+                    idx += 1;
+                }
+                _ => break,
+            }
+        }
+        if idx >= argv.len() {
+            bail!("env prefix without a command");
+        }
+        let (bin, args) = (&argv[idx], &argv[idx + 1..]);
+        let bin_name = Path::new(bin).file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !SHELL_ALLOWLIST.contains(&bin_name) {
+            bail!(
+                "command '{bin_name}' is not allowlisted (allowed: {})",
+                SHELL_ALLOWLIST.join(", ")
+            );
         }
         println!("zeroclaw: $ {}", command);
+        let home = std::env::var("HOME").unwrap_or_default();
+        let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+        let path = format!("{home}/.cargo/bin:{base_path}:/usr/local/bin:/usr/bin:/bin");
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args(args).current_dir(self.cwd()?).env("GIT_PAGER", "cat").env("PATH", path);
+        for (k, v) in &envs {
+            cmd.env(k, v);
+        }
         let out = tokio::time::timeout(
-            std::time::Duration::from_secs(SHELL_TIMEOUT_SEC),
-            tokio::process::Command::new(&argv[0])
-                .args(&argv[1..])
-                .current_dir(self.cwd()?)
-                .env("GIT_PAGER", "cat")
-                .output(),
+            std::time::Duration::from_secs(self.shell_timeout),
+            cmd.output(),
         )
         .await
-        .map_err(|_| anyhow!("command timed out after {SHELL_TIMEOUT_SEC}s"))??;
+        .map_err(|_| anyhow!("command timed out after {}s", self.shell_timeout))??;
         let mut text = String::from_utf8_lossy(&out.stdout).to_string();
         let err = String::from_utf8_lossy(&out.stderr);
         if !err.trim().is_empty() {
@@ -294,7 +323,7 @@ impl Cfg {
             text.push_str(&err);
         }
         text.push_str(&format!("\n[exit {}]", out.status.code().unwrap_or(-1)));
-        Ok(trunc(&text, TOOL_OUTPUT_LIMIT))
+        Ok(trim_output(&text))
     }
 }
 
@@ -333,6 +362,17 @@ fn sha256_hex(s: &str) -> String {
 
 fn trunc(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+/// Linker and compiler errors put the real message at the END, so keep both ends.
+fn trim_output(s: &str) -> String {
+    let total = s.chars().count();
+    if total <= TOOL_OUTPUT_LIMIT {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(TOOL_OUTPUT_LIMIT - 2000).collect();
+    let tail: String = s.chars().skip(total - 1800).collect();
+    format!("{head}\n…[truncated {} chars]…\n{tail}", total - TOOL_OUTPUT_LIMIT + 200)
 }
 
 fn tools() -> Value {
@@ -490,22 +530,56 @@ async fn main() -> Result<()> {
     let mut messages: Vec<Value> = vec![json!({"role":"system","content":system}), json!({"role":"user","content":user})];
 
     let mut done = false;
+    let mut empty_replies = 0usize;
+    let mut stalled_text = 0usize;
+    let mut wrap_up_nudged = false;
+    let wrap_up_at = cfg.max_steps.saturating_sub(12).max(1);
     for step in 1..=cfg.max_steps {
+        // Land the work before the budget dies: a run that writes code but runs out
+        // of steps before commit/push destroys its own deliverable.
+        if !wrap_up_nudged && step >= wrap_up_at {
+            wrap_up_nudged = true;
+            println!("zeroclaw: step {} wrap-up nudge", step);
+            messages.push(json!({"role":"user","content":"You are 12 steps from the end of this run's budget. Stop exploring: commit what works (`git add -A`, `git commit`), push the branch, post the evidence comment, and call finish(summary). Anything not committed is lost."}));
+        }
         let resp = chat(&cfg, &messages).await?;
         let (content, calls) = message_content(&resp);
         if !content.trim().is_empty() {
             println!("zeroclaw: step {} thought: {}", step, trunc(&content, 300));
         }
-        if calls.is_empty() {
-            let summary = if content.trim().is_empty() {
-                "zeroclaw finished without a summary.".to_string()
-            } else {
-                content
-            };
-            cfg.set_status("done", Some(&summary)).await?;
-            done = true;
-            break;
+        if calls.is_empty() && content.trim().is_empty() {
+            // An empty assistant message is a stall, not a completion: never close
+            // the card on it (that is how a failed build got recorded as done).
+            empty_replies += 1;
+            println!("zeroclaw: step {} empty reply ({}/3)", step, empty_replies);
+            if empty_replies > 3 {
+                cfg.comment("zeroclaw: the model returned empty replies three times; stopping without closing the card.")
+                    .await
+                    .ok();
+                bail!("empty model replies");
+            }
+            messages.push(json!({"role":"assistant","content":"(empty)"}));
+            messages.push(json!({"role":"user","content":"Your last reply was empty. Call a tool (read_file/write_file/patch/shell/paperclip_comment) or call finish with a summary. Do not answer with nothing."}));
+            continue;
         }
+        empty_replies = 0;
+        if calls.is_empty() {
+            // Text without a tool call is not a completion either: only `finish`
+            // closes a card. Narration like "next: branch …" used to mark a card
+            // done with zero work; nudge and keep the run alive.
+            stalled_text += 1;
+            println!("zeroclaw: step {} narrated without a tool call ({}/4)", step, stalled_text);
+            if stalled_text > 4 {
+                cfg.comment("zeroclaw: four replies narrated work without calling a tool or finish; stopping without closing the card.")
+                    .await
+                    .ok();
+                bail!("model narrated without acting");
+            }
+            messages.push(json!({"role":"assistant","content":content}));
+            messages.push(json!({"role":"user","content":"You described work but called no tool. Do it now with a tool call (read_file/write_file/patch/shell). Only call finish(summary) when the card's acceptance is actually met with evidence."}));
+            continue;
+        }
+        stalled_text = 0;
         messages.push(json!({"role":"assistant","content":content,"tool_calls":calls}));
         for call in &calls {
             let name = call.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
@@ -583,6 +657,7 @@ mod tests {
             body: String::new(),
             cwd: Some(dir.canonicalize().unwrap()),
             allow_no_workspace: false,
+            shell_timeout: 60,
         };
         assert!(cfg.resolve("ok.txt").is_ok());
         assert!(cfg.resolve("../escape.txt").is_err());
