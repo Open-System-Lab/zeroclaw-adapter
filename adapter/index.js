@@ -89,6 +89,11 @@ function buildEnv(ctx, cfg) {
   if (cfg.maxSteps !== undefined && cfg.maxSteps !== null) env.ZEROCLAW_MAX_STEPS = String(cfg.maxSteps);
   if (cfg.shellTimeoutSec !== undefined && cfg.shellTimeoutSec !== null) env.ZEROCLAW_SHELL_TIMEOUT = String(cfg.shellTimeoutSec);
   if (cfg.allowNoWorkspace === true) env.ZEROCLAW_ALLOW_NO_WORKSPACE = "1";
+  // Mirror progress onto the card so the board chat pane shows movement.
+  if (cfg.commentary === true) {
+    env.ZEROCLAW_COMMENTARY = "1";
+    if (cfg.commentaryEvery) env.ZEROCLAW_COMMENTARY_EVERY = String(cfg.commentaryEvery);
+  }
   // Workspace pin: config wins, then Paperclip's workspace env, then context.
   const cwd = resolveWorkspaceCwd(ctx, cfg);
   if (cwd) env.ZEROCLAW_WORKSPACE_CWD = cwd;

@@ -43,12 +43,23 @@ struct Cfg {
     cwd: Option<PathBuf>,
     allow_no_workspace: bool,
     shell_timeout: u64,
+    /// Post a short progress comment every N steps so the board shows movement —
+    /// the UI chat pane renders comments and zeroclaw sends no chat text otherwise.
+    commentary: bool,
+    commentary_every: usize,
 }
 
 fn env_or(key: &str, default: &str) -> String {
     match std::env::var(key) {
         Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
         _ => default.to_string(),
+    }
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        Err(_) => default,
     }
 }
 
@@ -132,6 +143,8 @@ fn cfg() -> Result<Cfg> {
         shell_timeout: env_or("ZEROCLAW_SHELL_TIMEOUT", "")
             .parse()
             .unwrap_or(SHELL_TIMEOUT_SEC),
+        commentary: env_bool("ZEROCLAW_COMMENTARY", false),
+        commentary_every: env_or("ZEROCLAW_COMMENTARY_EVERY", "4").parse().unwrap_or(4),
     })
 }
 
@@ -722,6 +735,7 @@ async fn main() -> Result<()> {
         }
         stalled_text = 0;
         messages.push(json!({"role":"assistant","content":content,"tool_calls":calls}));
+        let mut batch: Vec<String> = Vec::new();
         for call in &calls {
             let name = call.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
             let raw_args = call.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
@@ -748,9 +762,21 @@ async fn main() -> Result<()> {
                 }
             };
             messages.push(json!({"role":"tool","tool_call_id":id,"content":payload.to_string()}));
+            let brief = payload
+                .pointer("/result")
+                .or_else(|| payload.pointer("/error"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            batch.push(format!("{}: {}", name, trunc(&brief.replace('\n', " "), 70)));
         }
         if done {
             break;
+        }
+        // Mirror progress to the card every N steps: the UI chat pane renders
+        // comments, and zeroclaw emits no chat text, so otherwise it looks idle.
+        if cfg.commentary && step % cfg.commentary_every == 0 && !batch.is_empty() {
+            let line = format!("progress · step {step} — {}", batch.join(" | "));
+            cfg.comment(&line).await.ok();
         }
     }
 
@@ -816,6 +842,8 @@ mod tests {
             cwd: Some(dir.canonicalize().unwrap()),
             allow_no_workspace: false,
             shell_timeout: 60,
+            commentary: false,
+            commentary_every: 4,
         };
         assert!(cfg.resolve("ok.txt").is_ok());
         assert!(cfg.resolve("../escape.txt").is_err());
