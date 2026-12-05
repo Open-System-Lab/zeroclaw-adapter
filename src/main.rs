@@ -15,6 +15,9 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 const MAX_STEPS_DEFAULT: usize = 24;
+/// Empty replies are usually upstream noise, not a decision to stop: allow a few
+/// with backoff before giving up on the run.
+const EMPTY_REPLIES_MAX: usize = 6;
 const SHELL_TIMEOUT_SEC: u64 = 600;
 const TOOL_OUTPUT_LIMIT: usize = 6000;
 const SHELL_ALLOWLIST: &[&str] = &[
@@ -533,16 +536,33 @@ async fn chat(cfg: &Cfg, messages: &[Value]) -> Result<Value> {
     bail!("gateway call failed after 3 attempts: {}", last_err)
 }
 
-fn message_content(resp: &Value) -> (String, Vec<Value>) {
+fn message_content(resp: &Value) -> (String, Vec<Value>, String) {
     let msg = resp
         .get("choices")
         .and_then(|c| c.get(0))
         .and_then(|c| c.get("message"))
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
+    let mut content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
+    // Some upstreams (opencode-go "cheap") put the text in a reasoning field and
+    // leave `content` null — which looks exactly like an empty reply.
+    if content.trim().is_empty() {
+        for key in ["reasoning_content", "reasoning", "text"] {
+            if let Some(v) = msg.get(key).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                content = v.to_string();
+                break;
+            }
+        }
+    }
     let calls = msg.get("tool_calls").and_then(|t| t.as_array()).cloned().unwrap_or_default();
-    (content, calls)
+    let finish = resp
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    (content, calls, finish)
 }
 
 async fn run_tool(cfg: &Cfg, name: &str, args: &Value) -> Result<String> {
@@ -662,21 +682,23 @@ async fn main() -> Result<()> {
                 return Err(e);
             }
         };
-        let (content, calls) = message_content(&resp);
+        let (content, calls, finish) = message_content(&resp);
         if !content.trim().is_empty() {
             println!("zeroclaw: step {} thought: {}", step, trunc(&content, 300));
         }
         if calls.is_empty() && content.trim().is_empty() {
             // An empty assistant message is a stall, not a completion: never close
             // the card on it (that is how a failed build got recorded as done).
+            // Back off between nudges — upstreams like `cheap` go quiet in bursts.
             empty_replies += 1;
-            println!("zeroclaw: step {} empty reply ({}/3)", step, empty_replies);
-            if empty_replies > 3 {
-                cfg.comment("zeroclaw: the model returned empty replies three times; stopping without closing the card.")
+            println!("zeroclaw: step {} empty reply ({}/{}) finish_reason={:?} raw_len={}", step, empty_replies, EMPTY_REPLIES_MAX, finish, resp.to_string().len());
+            if empty_replies > EMPTY_REPLIES_MAX {
+                cfg.comment("zeroclaw: the model kept returning empty replies; stopping without closing the card.")
                     .await
                     .ok();
                 bail!("empty model replies");
             }
+            tokio::time::sleep(std::time::Duration::from_secs(3 * empty_replies as u64)).await;
             messages.push(json!({"role":"assistant","content":"(empty)"}));
             messages.push(json!({"role":"user","content":"Your last reply was empty. Call a tool (read_file/write_file/patch/shell/paperclip_comment) or call finish with a summary. Do not answer with nothing."}));
             continue;
