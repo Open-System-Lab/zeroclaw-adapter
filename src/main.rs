@@ -21,6 +21,9 @@ const SHELL_ALLOWLIST: &[&str] = &[
     "git", "cargo", "rustc", "ls", "cat", "head", "tail", "rg", "grep", "find", "wc", "sort",
     "diff", "jq", "mkdir", "cp", "mv", "pwd", "pkg-config", "pkgconf", "cmake", "make", "tar",
 ];
+/// Commands whose positional arguments are filesystem paths; they get the
+/// workspace-containment check (write_file/patch/read_file already resolve).
+const FILE_ARGS: &[&str] = &["cat", "head", "tail", "ls", "rg", "grep", "find", "wc", "diff", "cp", "mv", "mkdir", "tar"];
 
 struct Cfg {
     api: String,
@@ -301,6 +304,20 @@ impl Cfg {
                 SHELL_ALLOWLIST.join(", ")
             );
         }
+        // A read command may not reach outside the workspace by absolute path: this
+        // is how a card `cat`s ~/.config/osdrive/google.json and leaks the refresh token.
+        if FILE_ARGS.contains(&bin_name) {
+            let root = self.cwd()?.to_string_lossy().to_string();
+            for a in args {
+                if a == "--" || a.starts_with('-') {
+                    continue;
+                }
+                let outside = a.starts_with('/') && !a.starts_with(&root);
+                if outside || a.split('/').any(|seg| seg == "..") {
+                    bail!("path arg '{a}' leaves the workspace; only files under {root} may be read");
+                }
+            }
+        }
         println!("zeroclaw: $ {}", command);
         let home = std::env::var("HOME").unwrap_or_default();
         let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
@@ -362,6 +379,40 @@ fn sha256_hex(s: &str) -> String {
 
 fn trunc(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+const SECRET_KEYS: &[&str] = &[
+    "refresh_token",
+    "access_token",
+    "client_secret",
+    "api_key",
+    "apikey",
+    "password",
+];
+
+/// Strip credential values from anything that could reach a model, a log, or a card
+/// comment: `cat` of a token file, `git diff` of a config, an error echo.
+fn redact_secrets(s: &str, extra: &[String]) -> String {
+    let mut out = s.to_string();
+    for key in SECRET_KEYS {
+        // "key": "value" (json) and key=value / key: value (env-ish)
+        let needle = format!("\"{key}\":");
+        while let Some(i) = out.find(&needle) {
+            let rest = &out[i + needle.len()..];
+            let val_start = rest.find('"').map(|p| i + needle.len() + p);
+            let Some(vs) = val_start else { break };
+            let Some(ve) = out[vs + 1..].find('"').map(|p| vs + 1 + p) else {
+                break;
+            };
+            out = format!("{}\"{}\"{}", &out[..vs], "REDACTED", &out[ve + 1..]);
+        }
+    }
+    for e in extra {
+        if e.len() >= 8 {
+            out = out.replace(e, "REDACTED");
+        }
+    }
+    out
 }
 
 /// Linker and compiler errors put the real message at the END, so keep both ends.
@@ -521,6 +572,7 @@ async fn main() -> Result<()> {
          paperclip_comment(body), paperclip_set_status(status, comment?), finish(summary).\n\
          Rules: read before you write; keep diffs minimal; verify with a real command (cargo build/test, git status) before claiming success; \
          never invent command output; do not commit or push unless the card asks; \
+         never print credential files (use `jq keys` to inspect structure, never `cat`); \
          call finish when the acceptance is met or you are genuinely blocked, naming which and why.",
         cfg.company,
         cfg.model,
@@ -597,8 +649,11 @@ async fn main() -> Result<()> {
                 }
             } else {
                 match run_tool(&cfg, name, &args).await {
-                    Ok(v) => json!({"ok": true, "result": v}),
-                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                    Ok(v) => {
+                        let extra = [cfg.llm_key.clone(), cfg.token.clone()];
+                        json!({"ok": true, "result": redact_secrets(&v, &extra)})
+                    }
+                    Err(e) => json!({"ok": false, "error": redact_secrets(&e.to_string(), &[cfg.llm_key.clone(), cfg.token.clone()])}),
                 }
             };
             messages.push(json!({"role":"tool","tool_call_id":id,"content":payload.to_string()}));
@@ -628,6 +683,18 @@ mod tests {
         let nd = "{\"x\":1}\n{\"y\":2}\n";
         assert_eq!(parse_lenient(nd).unwrap()["y"], 2);
         assert!(parse_lenient("not json").is_none());
+    }
+
+    #[test]
+    fn redacts_credential_values() {
+        let src = r#"{"refresh_token":"1//abc123DEF456","client_secret":"GOCSPX-xyz987","note":"keep"}"#;
+        let out = redact_secrets(src, &[]);
+        assert!(!out.contains("abc123DEF456"));
+        assert!(!out.contains("GOCSPX-xyz987"));
+        assert!(out.contains("REDACTED"));
+        assert!(out.contains("keep"));
+        let out2 = redact_secrets("token sk-f3e123456789abcd", &["sk-f3e123456789abcd".into()]);
+        assert!(!out2.contains("sk-f3e123456789abcd"));
     }
 
     #[test]
