@@ -327,19 +327,69 @@ impl Cfg {
         for (k, v) in &envs {
             cmd.env(k, v);
         }
-        let out = tokio::time::timeout(
-            std::time::Duration::from_secs(self.shell_timeout),
-            cmd.output(),
-        )
-        .await
-        .map_err(|_| anyhow!("command timed out after {}s", self.shell_timeout))??;
-        let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-        let err = String::from_utf8_lossy(&out.stderr);
-        if !err.trim().is_empty() {
+        let started = std::time::Instant::now();
+        // Stream the command's output as it happens: a card that sits on
+        // `cargo build` for 10 minutes must not look frozen on the board.
+        cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| anyhow!("spawn {bin_name}: {e}"))?;
+        let mut out_buf = String::new();
+        let mut err_buf = String::new();
+        let mut so = child.stdout.take();
+        let mut se = child.stderr.take();
+        let so_task = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = String::new();
+            if let Some(pipe) = so.as_mut() {
+                let mut reader = tokio::io::BufReader::new(pipe);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    print!("zeroclaw: | {}", line.trim_end());
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    lines.push_str(&line);
+                    line.clear();
+                }
+            }
+            lines
+        });
+        let se_task = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = String::new();
+            if let Some(pipe) = se.as_mut() {
+                let mut reader = tokio::io::BufReader::new(pipe);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    print!("zeroclaw: | {}", line.trim_end());
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    lines.push_str(&line);
+                    line.clear();
+                }
+            }
+            lines
+        });
+        let status = tokio::time::timeout(std::time::Duration::from_secs(self.shell_timeout), child.wait()).await;
+        let code = match status {
+            Err(_) => {
+                let _ = child.kill().await;
+                bail!("command timed out after {}s", self.shell_timeout);
+            }
+            Ok(Err(e)) => return Err(anyhow!("wait {bin_name}: {e}")),
+            Ok(Ok(st)) => st.code().unwrap_or(-1),
+        };
+        out_buf.push_str(&so_task.await.unwrap_or_default());
+        err_buf.push_str(&se_task.await.unwrap_or_default());
+        let elapsed = started.elapsed().as_secs();
+        let mut text = out_buf;
+        if !err_buf.trim().is_empty() {
             text.push_str("\n[stderr]\n");
-            text.push_str(&err);
+            text.push_str(&err_buf);
         }
-        text.push_str(&format!("\n[exit {}]", out.status.code().unwrap_or(-1)));
+        text.push_str(&format!("\n[exit {code} in {elapsed}s]"));
         Ok(trim_output(&text))
     }
 }
@@ -668,7 +718,9 @@ async fn main() -> Result<()> {
                 match run_tool(&cfg, name, &args).await {
                     Ok(v) => {
                         let extra = [cfg.llm_key.clone(), cfg.token.clone()];
-                        json!({"ok": true, "result": redact_secrets(&v, &extra)})
+                        let shown = redact_secrets(&v, &extra);
+                        println!("zeroclaw: [{}] {}", name, trunc(&shown.replace('\n', " "), 160));
+                        json!({"ok": true, "result": shown})
                     }
                     Err(e) => json!({"ok": false, "error": redact_secrets(&e.to_string(), &[cfg.llm_key.clone(), cfg.token.clone()])}),
                 }
