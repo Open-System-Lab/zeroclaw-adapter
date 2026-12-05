@@ -395,16 +395,23 @@ const SECRET_KEYS: &[&str] = &[
 fn redact_secrets(s: &str, extra: &[String]) -> String {
     let mut out = s.to_string();
     for key in SECRET_KEYS {
-        // "key": "value" (json) and key=value / key: value (env-ish)
+        // "key": "value" — advance past each replacement, otherwise the needle is
+        // still present in the output and the loop never terminates.
         let needle = format!("\"{key}\":");
-        while let Some(i) = out.find(&needle) {
-            let rest = &out[i + needle.len()..];
-            let val_start = rest.find('"').map(|p| i + needle.len() + p);
-            let Some(vs) = val_start else { break };
-            let Some(ve) = out[vs + 1..].find('"').map(|p| vs + 1 + p) else {
+        let mut from = 0usize;
+        let mut guard = 0usize;
+        while from < out.len() {
+            let Some(rel) = out[from..].find(&needle) else { break };
+            let after = from + rel + needle.len();
+            let Some(open_rel) = out[after..].find('"') else { break };
+            let vs = after + open_rel;
+            let Some(close_rel) = out[vs + 1..].find('"') else { break };
+            let ve = vs + 1 + close_rel;
+            out = format!("{}\"REDACTED\"{}", &out[..vs], &out[ve + 1..]);
+            from = vs + 1 + "REDACTED".len();
+            if { guard += 1; guard > 10_000 } {
                 break;
-            };
-            out = format!("{}\"{}\"{}", &out[..vs], "REDACTED", &out[ve + 1..]);
+            }
         }
     }
     for e in extra {
@@ -594,7 +601,17 @@ async fn main() -> Result<()> {
             println!("zeroclaw: step {} wrap-up nudge", step);
             messages.push(json!({"role":"user","content":"You are 12 steps from the end of this run's budget. Stop exploring: commit what works (`git add -A`, `git commit`), push the branch, post the evidence comment, and call finish(summary). Anything not committed is lost."}));
         }
-        let resp = chat(&cfg, &messages).await?;
+        let resp = match chat(&cfg, &messages).await {
+            Ok(r) => r,
+            Err(e) => {
+                // Leave the reason on the card: a bare adapter_failed + "blocked"
+                // forces a human to dig through run logs to learn why.
+                let extra = [cfg.llm_key.clone(), cfg.token.clone()];
+                let msg = format!("zeroclaw: gateway call failed at step {step}; stopping without closing the card.\n\n```\n{}\n```", trunc(&redact_secrets(&e.to_string(), &extra), 800));
+                cfg.comment(&msg).await.ok();
+                return Err(e);
+            }
+        };
         let (content, calls) = message_content(&resp);
         if !content.trim().is_empty() {
             println!("zeroclaw: step {} thought: {}", step, trunc(&content, 300));
