@@ -143,7 +143,7 @@ fn cfg() -> Result<Cfg> {
         shell_timeout: env_or("ZEROCLAW_SHELL_TIMEOUT", "")
             .parse()
             .unwrap_or(SHELL_TIMEOUT_SEC),
-        commentary: env_bool("ZEROCLAW_COMMENTARY", false),
+        commentary: env_or("ZEROCLAW_COMMENTARY", "1").trim() != "0",
         commentary_every: env_or("ZEROCLAW_COMMENTARY_EVERY", "4").parse().unwrap_or(4),
     })
 }
