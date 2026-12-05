@@ -23,6 +23,9 @@ const TOOL_OUTPUT_LIMIT: usize = 6000;
 const SHELL_ALLOWLIST: &[&str] = &[
     "git", "cargo", "rustc", "ls", "cat", "head", "tail", "rg", "grep", "find", "wc", "sort",
     "diff", "jq", "mkdir", "cp", "mv", "pwd", "pkg-config", "pkgconf", "cmake", "make", "tar",
+    // `gh` lets a card open/merge its own PR instead of stopping at "branch pushed,
+    // PR creation blocked by tooling" (that is how OPE-26 ended).
+    "gh",
 ];
 /// Commands whose positional arguments are filesystem paths; they get the
 /// workspace-containment check (write_file/patch/read_file already resolve).
