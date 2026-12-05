@@ -632,12 +632,13 @@ async fn main() -> Result<()> {
     let mut cfg = cfg()?;
     let cwd_label = cfg.cwd.as_deref().map(|p| p.display().to_string()).unwrap_or_else(|| "(unbound)".into());
     println!(
-        "zeroclaw {} | issue {} | model {} | cwd {} | gateway {}",
+        "zeroclaw {} | issue {} | model {} | cwd {} | gateway {} | commentary {}",
         env!("CARGO_PKG_VERSION"),
         cfg.issue,
         cfg.model,
         cwd_label,
-        cfg.llm_base
+        cfg.llm_base,
+        if cfg.commentary { format!("on/{}", cfg.commentary_every) } else { "off".to_string() }
     );
 
     let issue = cfg.issue_view().await.context("fetching issue")?;
@@ -674,6 +675,8 @@ async fn main() -> Result<()> {
     let mut done = false;
     let mut empty_replies = 0usize;
     let mut stalled_text = 0usize;
+    let mut tool_count = 0usize;
+    let mut commentary_fired = false;
     let mut wrap_up_nudged = false;
     let wrap_up_at = cfg.max_steps.saturating_sub(12).max(1);
     for step in 1..=cfg.max_steps {
@@ -736,6 +739,7 @@ async fn main() -> Result<()> {
         stalled_text = 0;
         messages.push(json!({"role":"assistant","content":content,"tool_calls":calls}));
         let mut batch: Vec<String> = Vec::new();
+        let batch_len = calls.len();
         for call in &calls {
             let name = call.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
             let raw_args = call.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
@@ -772,10 +776,13 @@ async fn main() -> Result<()> {
         if done {
             break;
         }
-        // Mirror progress to the card every N steps: the UI chat pane renders
-        // comments, and zeroclaw emits no chat text, so otherwise it looks idle.
-        if cfg.commentary && step % cfg.commentary_every == 0 && !batch.is_empty() {
-            let line = format!("progress · step {step} — {}", batch.join(" | "));
+        // Mirror progress to the card: the first batch always, then every N tool
+        // calls. The UI chat pane renders comments and zeroclaw sends no chat text,
+        // so without this a run looks idle no matter how much it is doing.
+        tool_count += batch_len;
+        if cfg.commentary && !batch.is_empty() && (!commentary_fired || tool_count % cfg.commentary_every == 0) {
+            commentary_fired = true;
+            let line = format!("progress · step {step} ({} tool calls) — {}", tool_count, batch.join(" | "));
             cfg.comment(&line).await.ok();
         }
     }
