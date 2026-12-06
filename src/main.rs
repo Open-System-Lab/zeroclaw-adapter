@@ -25,8 +25,10 @@ const SHELL_ALLOWLIST: &[&str] = &[
     "diff", "jq", "mkdir", "cp", "mv", "pwd", "pkg-config", "pkgconf", "cmake", "make", "tar",
     // `gh` lets a card open/merge its own PR instead of stopping at "branch pushed,
     // PR creation blocked by tooling" (that is how OPE-26 ended). `rclone` and
-    // `python3` are for the P4 WebDAV test server and local fixtures.
-    "gh", "rclone", "python3",
+    // `python3` are for the P4 WebDAV test server and local fixtures. `npm`/`npx`/
+    // `node` are for the Skykeep desktop cards, whose acceptance is `npm ci` +
+    // `npm run build` — without them a card can only claim the build passes.
+    "gh", "rclone", "python3", "npm", "npx", "node",
 ];
 /// Commands whose positional arguments are filesystem paths; they get the
 /// workspace-containment check (write_file/patch/read_file already resolve).
