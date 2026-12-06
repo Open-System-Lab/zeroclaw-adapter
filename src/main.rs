@@ -629,8 +629,34 @@ async fn run_tool(cfg: &Cfg, name: &str, args: &Value) -> Result<String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    if std::env::args().any(|a| a == "--version") {
+    // `zeroclaw` is a Paperclip adapter engine, not an interactive tool: run it by
+    // hand and it must still explain itself instead of dying on a missing env var.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("zeroclaw {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") || args.is_empty() {
+        println!(
+            "zeroclaw {} — Paperclip adapter engine (chat loop over the 9router gateway)\n\
+             \n\
+             usage: zeroclaw            run one card (the Paperclip shim sets the env)\n\
+             \n\
+             env (set by adapter/index.js):\n\
+             \x20 ZEROCLAW_ISSUE_ID      card id — required to run\n\
+             \x20 ZEROCLAW_RUN_ID         run id\n\
+             \x20 ZEROCLAW_TASK_TITLE/BODY  card title and description\n\
+             \x20 ZEROCLAW_BASE_URL/KEY   gateway (else ~/.config/zeroclaw/9router.env)\n\
+             \x20 ZEROCLAW_MODEL          default cheap\n\
+             \x20 ZEROCLAW_MAX_STEPS      default {}\n\
+             \x20 ZEROCLAW_SHELL_TIMEOUT  seconds, default 600\n\
+             \x20 ZEROCLAW_COMMENTARY     post progress comments (1=on, 0=off)\n\
+             \n\
+             flags: --version, --help\n\
+             Running it by hand needs ZEROCLAW_ISSUE_ID; there is no interactive mode.",
+            env!("CARGO_PKG_VERSION"),
+            MAX_STEPS_DEFAULT
+        );
         return Ok(());
     }
     let mut cfg = cfg()?;
