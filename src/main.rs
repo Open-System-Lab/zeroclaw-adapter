@@ -636,7 +636,10 @@ async fn main() -> Result<()> {
         println!("zeroclaw {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    if args.iter().any(|a| a == "--help" || a == "-h") || args.is_empty() {
+    // Only an explicit flag asks for help: with no args the shim still runs the card
+    // (all context arrives via env), so treating "no args" as help would exit 0
+    // without doing any work.
+    if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "zeroclaw {} — Paperclip adapter engine (chat loop over the 9router gateway)\n\
              \n\
